@@ -236,8 +236,8 @@ class WelcomeWindow(GlassWindow):
         if IS_LINUX:
             from . import platform_linux
             if platform_linux.is_wayland():
-                note = QLabel("You're on a Wayland session: the Shift-while-dragging trigger needs X11 (e.g. XFCE). "
-                              "Right-click a file → Open With → DragShift still works.")
+                note = QLabel("You're on a Wayland session: the Shift-while-dragging trigger needs X11. "
+                              "Use right-click → Scripts / Open With → DragShift, or the tray menu.")
                 note.setObjectName("warn")
                 note.setWordWrap(True)
                 self.body.addWidget(note)

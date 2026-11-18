@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import html
 import io
+import os
+import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from PIL import Image, ImageOps
@@ -17,6 +21,24 @@ try:  # HEIC / HEIF support
     HEIF_OK = True
 except Exception:  # pragma: no cover
     HEIF_OK = False
+
+
+def _check_avif() -> bool:
+    try:
+        from PIL import features
+        if features.check("avif"):
+            Image.init()
+            return "AVIF" in Image.SAVE
+    except Exception:
+        pass
+    try:
+        Image.init()
+        return "AVIF" in Image.SAVE
+    except Exception:
+        return False
+
+
+AVIF_OK = _check_avif()
 
 try:
     import pymupdf as fitz
@@ -292,6 +314,37 @@ def _word_to_pdf(src: Path, out: Path) -> bool:
         return False
 
 
+def _libreoffice_to_pdf(src: Path, out: Path) -> bool:
+    """Use LibreOffice headless (if installed on Linux/macOS) for high-fidelity DOCX→PDF."""
+    if sys.platform == "win32":
+        return False
+    lo = shutil.which("soffice") or shutil.which("libreoffice")
+    if not lo:
+        return False
+    try:
+        with tempfile.TemporaryDirectory(prefix="dragshift-lo-") as tmp:
+            r = subprocess.run(
+                [lo, "--headless", "--convert-to", "pdf", "--outdir", tmp, str(src.resolve())],
+                capture_output=True,
+                timeout=30,
+            )
+            if r.returncode != 0:
+                return False
+            produced = Path(tmp) / f"{src.stem}.pdf"
+            if not produced.exists():
+                pdfs = list(Path(tmp).glob("*.pdf"))
+                if not pdfs:
+                    return False
+                produced = pdfs[0]
+            try:
+                os.replace(produced, out)
+            except OSError:
+                atomic_save(lambda dst: shutil.copy2(produced, dst), out)
+            return out.exists()
+    except Exception:
+        return False
+
+
 CSS = """
 * { font-family: sans-serif; }
 body { font-size: 11pt; line-height: 1.35; }
@@ -320,7 +373,7 @@ def html_to_pdf(body_html: str, out: Path) -> None:
 def docx_to_pdf(src: str | Path) -> list[Path]:
     src = Path(src)
     out = sibling(src, ext=".pdf")
-    if not _word_to_pdf(src, out):
+    if not _word_to_pdf(src, out) and not _libreoffice_to_pdf(src, out):
         html_to_pdf(docx_to_html(src), out)
     return [out]
 
@@ -361,6 +414,8 @@ def targets_for(cat: str, src_ext: str) -> list[str]:
         t = [x for x in IMAGE_TARGETS if x != cur]
         if not HEIF_OK:
             t = [x for x in t if x != "HEIC"]
+        if not AVIF_OK:
+            t = [x for x in t if x != "AVIF"]
         return t
     return {"pdf": PDF_TARGETS, "docx": DOCX_TARGETS, "text": TEXT_TARGETS}.get(cat, [])
 

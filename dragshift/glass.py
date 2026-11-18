@@ -298,7 +298,13 @@ def grab_screen(x: int, y: int, w: int, h: int, below_window: int = 0):
     from PySide6.QtCore import QPoint
     from PySide6.QtGui import QGuiApplication
     scr = QGuiApplication.screenAt(QPoint(x + w // 2, y + h // 2)) or QGuiApplication.primaryScreen()
+    if scr is None:
+        return None
     g = scr.geometry()
+    if sys.platform.startswith("linux") and not os.environ.get("QT_QPA_PLATFORM", "").startswith("offscreen"):
+        from . import platform_linux
+        if platform_linux.is_wayland():
+            return platform_linux.wallpaper_backdrop(x - g.x(), y - g.y(), w, h, g.width(), g.height())
     try:
         shot = scr.grabWindow(0, x - g.x(), y - g.y(), w, h)
     except Exception:

@@ -26,8 +26,16 @@ TIP_URL = "https://cash.app/$AtikaKadesha"
 VERSION = __version__
 IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
-from .handoff import ipc_name
+IS_LINUX = sys.platform.startswith("linux")
+from .handoff import ipc_name, parse_file_args
 IPC_NAME = ipc_name()
+
+
+def _is_wayland() -> bool:
+    if not IS_LINUX:
+        return False
+    from . import platform_linux
+    return platform_linux.is_wayland()
 
 GLYPHS = {"Compress": "⇲", "Metadata": "ⓘ", "Redact": "▮", "Crop": "⌗", "Edit": "☼",
           "Annotate": "✎", "Add BG": "▣", "Resize": "⤢", "Split": "✂", "Rotate": "⟳",
@@ -113,7 +121,12 @@ def make_tray_icon() -> QIcon:
 
 
 def make_icon() -> QIcon:
-    ico = Path(__file__).with_name("assets") / "dragshift.ico"
+    assets = Path(__file__).with_name("assets")
+    if IS_LINUX:
+        png = assets / "dragshift.png"
+        if png.exists():
+            return QIcon(str(png))
+    ico = assets / "dragshift.ico"
     if ico.exists():
         return QIcon(str(ico))
     pm = QPixmap(64, 64)
@@ -157,14 +170,22 @@ class DragShiftApp(QObject):
         self.server.listen(IPC_NAME)
         self.server.newConnection.connect(self._ipc)
 
+        wayland = _is_wayland()
         self.tray = QSystemTrayIcon(make_tray_icon(), self)
-        self.tray.setToolTip(f"{APP_NAME} — press {self.trigger_label()} while dragging a file")
+        self.tray.setToolTip(self._tray_tooltip())
         m = QMenu()
         m.setStyleSheet(glass.QSS)
-        self.act_enabled = QAction("Enabled", m, checkable=True, checked=True)
-        self.act_enabled.toggled.connect(lambda on: setattr(self.watcher, "enabled", on))
-        m.addAction(self.act_enabled)
-        m.addAction("Open a file…", self.open_dialog)
+        if wayland:
+            self.watcher.enabled = False
+            m.addAction("Open a file…", self.open_dialog)
+            self.act_enabled = QAction("Shift+drag (X11 only)", m, checkable=True, checked=False)
+            self.act_enabled.setEnabled(False)
+            m.addAction(self.act_enabled)
+        else:
+            self.act_enabled = QAction("Enabled", m, checkable=True, checked=True)
+            self.act_enabled.toggled.connect(lambda on: setattr(self.watcher, "enabled", on))
+            m.addAction(self.act_enabled)
+            m.addAction("Open a file…", self.open_dialog)
         m.addSeparator()
         m.addAction("Settings…", self.open_settings)
         m.addAction("How to use", self.show_welcome)
@@ -175,6 +196,11 @@ class DragShiftApp(QObject):
         self.tray.setContextMenu(m)
         self.tray.activated.connect(self._tray_click)
         self.tray.show()
+
+    def _tray_tooltip(self) -> str:
+        if _is_wayland():
+            return f"{APP_NAME} — right-click a file or use this menu"
+        return f"{APP_NAME} — press {self.trigger_label()} while dragging a file"
 
     def trigger_label(self) -> str:
         return dict(TRIGGERS).get(self.settings.get("trigger"), "Shift")
@@ -204,8 +230,9 @@ class DragShiftApp(QObject):
             if files:
                 self.queue_files(files)
             elif data.get("show"):
-                self.toasts.info("DragShift is already running",
-                                 f"Drag any file and press {self.trigger_label()}. It lives in the tray.")
+                msg = ("Right-click a file → Scripts / Open With → DragShift, or use the tray icon."
+                       if _is_wayland() else f"Drag any file and press {self.trigger_label()}. It lives in the tray.")
+                self.toasts.info("DragShift is already running", msg)
             sock.disconnectFromServer()
             sock.deleteLater()
 
@@ -364,7 +391,7 @@ class DragShiftApp(QObject):
 
     def _settings_changed(self):
         self.watcher.set_key(self.settings.get("trigger"))
-        self.tray.setToolTip(f"{APP_NAME} — press {self.trigger_label()} while dragging a file")
+        self.tray.setToolTip(self._tray_tooltip())
 
     def show_welcome(self):
         self.open_window(WelcomeWindow(self.settings, self.trigger_label()))
@@ -417,6 +444,8 @@ def setup_logging():
     import faulthandler
     if IS_MAC:
         base = Path.home() / "Library" / "Logs" / "DragShift"
+    elif IS_LINUX:
+        base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "DragShift"
     else:
         base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share") / "DragShift"
     base.mkdir(parents=True, exist_ok=True)
@@ -453,12 +482,14 @@ def main(argv: list[str] | None = None) -> int:
         mac_setup(qapp)
     qapp.setApplicationName(APP_NAME)
     qapp.setApplicationVersion(VERSION)
+    if IS_LINUX:
+        qapp.setDesktopFileName("dragshift")
     qapp.setQuitOnLastWindowClosed(False)
     qapp.setWindowIcon(make_icon())
 
     if "--selftest" in argv:
         return selftest()
-    files = [os.path.abspath(a) for a in argv[1:] if not a.startswith("-") and os.path.exists(a)]
+    files = parse_file_args(argv)
     # already running? hand over and exit (instant: no second UI start-up)
     if send_to_running({"files": files} if files else {"show": "--quiet" not in argv}):
         return 0
@@ -471,8 +502,9 @@ def main(argv: list[str] | None = None) -> int:
     elif not app.settings.get("welcomed"):
         QTimer.singleShot(300, app.show_welcome)
     elif "--quiet" not in argv:
-        QTimer.singleShot(400, lambda: app.toasts.info(
-            "DragShift is running", f"Drag any file, then press {app.trigger_label()}."))
+        msg = ("Right-click a file → Scripts / Open With → DragShift, or use the tray icon."
+               if _is_wayland() else f"Drag any file, then press {app.trigger_label()}.")
+        QTimer.singleShot(400, lambda: app.toasts.info("DragShift is running", msg))
     return qapp.exec()
 
 

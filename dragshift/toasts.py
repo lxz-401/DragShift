@@ -26,6 +26,13 @@ GAP = 10
 MARGIN = 18
 
 
+def _is_wayland() -> bool:
+    if not sys.platform.startswith("linux"):
+        return False
+    from . import platform_linux
+    return platform_linux.is_wayland()
+
+
 def reveal(path: str | Path):
     path = str(path)
     if sys.platform == "win32":
@@ -86,7 +93,7 @@ class ToastCard(QWidget):
         self.spin = 0.0
         self.hover_btn = -1
         self.buttons: list[tuple[str, QRectF]] = []
-        self._fade = 0.0
+        self._fade = 1.0
         from .liquid import GlassStyle
         self.liquid = glass.LiquidBacking(self, 20, GlassStyle(blur=8, strength=12, bezel=16))
         self.liquid.changed.connect(self.update)
@@ -132,14 +139,17 @@ class ToastCard(QWidget):
 
     def _set_fade(self, v):
         self._fade = float(v)
-        self.setWindowOpacity(self._fade)
+        if not _is_wayland():
+            self.setWindowOpacity(self._fade)
         self.update()
 
     def appear(self, rect: QRect):
         self.setGeometry(rect)
         glass.apply_shape(self, glass.rounded_rect_path(QRectF(0, 0, W, H), 20))
         self.liquid.capture_at(rect)
-        self.setWindowOpacity(0.0)
+        self._fade = 0.0
+        if not _is_wayland():
+            self.setWindowOpacity(0.0)
         self.show()
         self.liquid.excluded = glass.exclude_from_capture(int(self.winId()))
         self.fade.start()
@@ -150,7 +160,7 @@ class ToastCard(QWidget):
         self.setGeometry(rect)
         if self.liquid.excluded:
             self.liquid.refresh()
-        else:
+        elif not _is_wayland():
             self.liquid.image = None
             self.update()
 
@@ -218,6 +228,8 @@ class ToastCard(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setRenderHint(QPainter.TextAntialiasing)
+        if _is_wayland():
+            p.setOpacity(self._fade)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         path = glass.rounded_rect_path(r, 20)
         img = self.liquid.image

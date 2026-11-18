@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import sys
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (QHBoxLayout, QLabel, QPushButton, QSizeGrip, QVBoxLayout,
                                QWidget)
@@ -11,6 +11,13 @@ from PySide6.QtWidgets import (QHBoxLayout, QLabel, QPushButton, QSizeGrip, QVBo
 from . import glass
 
 IS_WIN = sys.platform == "win32"
+
+
+def _is_wayland() -> bool:
+    if not sys.platform.startswith("linux"):
+        return False
+    from . import platform_linux
+    return platform_linux.is_wayland()
 
 
 class GlassWindow(QWidget):
@@ -30,6 +37,7 @@ class GlassWindow(QWidget):
         self.radius = 18
         self.liquid = glass.LiquidBacking(self, self.radius)
         self.liquid.changed.connect(self.update)
+        self._resize_capture = QTimer(self, singleShot=True, interval=140, timeout=self._recapture_wayland)
         self._fade = 0.0
 
         outer = QVBoxLayout(self)
@@ -87,12 +95,21 @@ class GlassWindow(QWidget):
 
     def moveEvent(self, e):
         super().moveEvent(e)
-        self._stale()
+        if not _is_wayland():
+            self._stale()
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
         glass.apply_shape(self, glass.rounded_rect_path(QRectF(self.rect()), self.radius))
-        self._stale()
+        if _is_wayland():
+            if self.isVisible() and hasattr(self, "_resize_capture"):
+                self._resize_capture.start()
+        else:
+            self._stale()
+
+    def _recapture_wayland(self):
+        if self.isVisible() and self.width() > 0 and self.height() > 0:
+            self.liquid.capture_at(self.rect())
 
     def _stale(self):
         if not self.isVisible():

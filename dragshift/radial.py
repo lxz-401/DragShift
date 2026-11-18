@@ -7,11 +7,12 @@ from __future__ import annotations
 
 import math
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import (QEasingCurve, QObject, QPoint, QPointF, QRectF, QRunnable, Qt,
+from PySide6.QtCore import (QEasingCurve, QEvent, QObject, QPoint, QPointF, QRectF, QRunnable, Qt,
                             QThreadPool, QTimer, QVariantAnimation, Signal)
 from PySide6.QtGui import (QColor, QCursor, QFont, QGuiApplication, QImage, QPainter,
                            QPainterPath, QPen, QPixmap, QRadialGradient)
@@ -19,6 +20,13 @@ from PySide6.QtWidgets import QWidget
 
 from . import glass
 from .util import resolve_shortcuts, ui_family
+
+
+def _is_wayland() -> bool:
+    if not sys.platform.startswith("linux"):
+        return False
+    from . import platform_linux
+    return platform_linux.is_wayland()
 
 
 @dataclass
@@ -97,6 +105,8 @@ class RadialMenu(QWidget):
         super().__init__(None)
         self.build_rings = build_rings
         self.describe = describe
+        self.click_mode = False  # opened from tray/menu instead of a drag
+        self._shown_at = 0.0
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool | Qt.WindowStaysOnTopHint |
                             Qt.WindowDoesNotAcceptFocus | Qt.NoDropShadowWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -119,7 +129,6 @@ class RadialMenu(QWidget):
         self._serial = 0
         self.got_drag = False
         self.hub_armed = False
-        self.click_mode = False  # opened from tray/menu instead of a drag
         self._t = 1.0            # pop-in animation 0..1
         self._swap = 1.0         # ring-swap animation 0..1
         self.spring: list[float] = []   # per-petal hover amount 0..1 (eased every frame)
@@ -145,6 +154,7 @@ class RadialMenu(QWidget):
         # snapshot what's underneath *before* we appear
         self._serial += 1
         self.liquid = {}
+        wayland = _is_wayland()
         try:
             if sys.platform == "darwin":
                 # macOS captures "below the drag window": the drag picture never gets in
@@ -158,6 +168,11 @@ class RadialMenu(QWidget):
                     # cursor; erase that area — it ends up under the hub, blurred anyway
                     cx, cy = pos.x() - tl.x(), pos.y() - tl.y()
                     raw = glass.inpaint_rects(raw, [(cx - 70, cy - 64, cx + 70, cy + 64)])
+                shot = QPixmap.fromImage(glass.qimage_from_pil(raw))
+            elif wayland:
+                raw = glass.grab_screen(tl.x(), tl.y(), SIZE, SIZE)
+                if raw is None:
+                    raise RuntimeError("capture failed")
                 shot = QPixmap.fromImage(glass.qimage_from_pil(raw))
             else:
                 with glass.hidden_drag_images() as hid:
@@ -184,11 +199,20 @@ class RadialMenu(QWidget):
         except Exception:
             self.backdrop = None
             self._raw_backdrop = None
-        self.move(tl)
         self.hover = -1
         self.got_drag = False
         self.hub_armed = False  # drags start on the hub; don't flip until they leave it
         self.click_mode = paths is not None
+        if wayland:
+            has_no_focus = bool(self.windowFlags() & Qt.WindowDoesNotAcceptFocus)
+            want_no_focus = not self.click_mode
+            if has_no_focus != want_no_focus:
+                flags = self.windowFlags()
+                flags = (flags | Qt.WindowDoesNotAcceptFocus) if want_no_focus else (flags & ~Qt.WindowDoesNotAcceptFocus)
+                self.setWindowFlags(flags)
+                self.setAttribute(Qt.WA_TranslucentBackground, True)
+            self.setAttribute(Qt.WA_ShowWithoutActivating, want_no_focus)
+        self.move(tl)
         early = []
         if paths is None and sys.platform == "darwin":
             from . import platform_mac
@@ -207,10 +231,14 @@ class RadialMenu(QWidget):
         self._t = 0.0
         self._shape()
         self.show()
+        self._shown_at = time.monotonic()
         self.raise_()
+        if wayland and self.click_mode:
+            self.activateWindow()
+            self.setFocus()
         self.anim.start()
         self.frame.start()
-        if self.click_mode:
+        if self.click_mode and not wayland:
             # behave like a popup: a click anywhere outside dismisses it
             QTimer.singleShot(0, self.grabMouse)
 
@@ -226,6 +254,13 @@ class RadialMenu(QWidget):
         if QWidget.mouseGrabber() is self:
             self.releaseMouse()
         super().hideEvent(e)
+
+    def changeEvent(self, e):
+        if (_is_wayland() and getattr(self, "click_mode", False)
+                and e.type() == QEvent.WindowDeactivate and self.isVisible()
+                and time.monotonic() - getattr(self, "_shown_at", 0.0) > 0.25):
+            self.close_menu()
+        super().changeEvent(e)
 
     def _render(self, n: int):
         if n <= 0 or n in self.liquid or self._raw_backdrop is None:
